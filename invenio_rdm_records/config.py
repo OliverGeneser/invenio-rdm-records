@@ -28,6 +28,7 @@ from invenio_rdm_records.services.review.policy import NewRecordVersionReviewPol
 from . import tokens
 from .requests.community_inclusion import CommunityInclusion
 from .requests.community_submission import CommunitySubmission
+from .requests.ownership_transfer import OwnershipTransfer
 from .resources.serializers import DataCite45JSONSerializer
 from .services import facets
 from .services.config import lock_edit_published_files
@@ -314,6 +315,22 @@ both. When your policy comes into effect on a date in the future it will be used
 and this is the date which you will use to check whether the new or old policy
 will apply.
 """
+
+#
+# Ownership transfer by users
+#
+RDM_OWNERSHIP_TRANSFER_ENABLED = False
+"""Enable record/community ownership transfer requests.
+
+When ``False`` (default), creation/acceptance is rejected. Set to ``True``
+to allow record owners and community owners to transfer ownership to users
+that allowed it via the ``Allow ownership transfer requests``
+(``accept_ownership_transfers`` preference, off by default). When disabled,
+no request can be created targeting a user.
+"""
+
+RDM_OWNERSHIP_TRANSFER_REQUEST_CLS = OwnershipTransfer
+"""Request type class for ownership transfer requests."""
 
 #
 # Record communities

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from flask import current_app
 from invenio_access.permissions import system_identity, system_user_id
 from invenio_accounts.models import User
+from invenio_accounts.proxies import current_datastore
 from invenio_db import db
 from invenio_drafts_resources.resources.records.errors import DraftNotCreatedError
 from invenio_drafts_resources.services.records import RecordService
@@ -30,11 +31,13 @@ from invenio_records_resources.services.uow import (
 from invenio_requests.proxies import current_requests_service as requests_service
 from invenio_requests.services.results import EntityResolverExpandableField
 from invenio_search.engine import dsl
+from invenio_users_resources.proxies import current_users_service
 from marshmallow import ValidationError
 from sqlalchemy.exc import NoResultFound
 
 from invenio_rdm_records.records.models import RDMRecordQuota, RDMUserQuota
 from invenio_rdm_records.requests.file_modification import FileModification
+from invenio_rdm_records.requests.ownership_transfer import OwnershipTransfer
 from invenio_rdm_records.requests.quota_increase import QuotaIncrease
 from invenio_rdm_records.requests.record_deletion import RecordDeletion
 from invenio_rdm_records.services.pids.tasks import register_or_update_pid
@@ -321,6 +324,180 @@ class RDMRecordService(RecordService):
             )
 
         return request
+
+    @unit_of_work()
+    def request_ownership_transfer(self, identity, id_, data=None, uow=None):
+        """Create and submit a record ownership transfer request."""
+        if not current_app.config.get("RDM_OWNERSHIP_TRANSFER_ENABLED", False):
+            raise PermissionDeniedError()
+
+        record = self.record_cls.pid.resolve(id_)
+
+        # Only the current owner (or someone with manage permission) can
+        # initiate a transfer. The request's CreateAction re-validates
+        # ownership and receiver opt-in.
+        try:
+            owner_id = record.parent.access.owned_by.owner_id
+        except Exception:
+            owner_id = None
+        if owner_id is None or str(owner_id) != str(identity.id):
+            # Fall back to generic manage permission for admins/curators.
+            try:
+                self.require_permission(identity, "manage", record=record)
+            except Exception:
+                raise PermissionDeniedError()
+
+        data = data or {}
+        receiver_ref = data.get("receiver")
+        # Accept {"user": "<id>"} or plain "<id>".
+        if isinstance(receiver_ref, dict):
+            receiver_id = receiver_ref.get("user")
+        else:
+            receiver_id = receiver_ref
+        if not receiver_id:
+            raise ValidationError({"receiver": ["A receiving user is required."]})
+
+        try:
+            receiver_user = current_datastore.get_user_by_id(int(receiver_id))
+        except (ValueError, TypeError):
+            receiver_user = None
+        if receiver_user is None:
+            raise ValidationError({"receiver": ["Receiving user not found."]})
+
+        request = requests_service.create(
+            identity,
+            request_type=OwnershipTransfer,
+            topic=record,
+            creator=identity.user,
+            receiver=receiver_user,
+            data={},
+            uow=uow,
+        )
+        request = requests_service.execute_action(
+            identity, request.id, "submit", uow=uow
+        )
+
+        return request
+
+    def search_ownership_transfer_users(self, identity, id_, q=None, size=10):
+        """Search users eligible as ownership transfer receivers.
+
+        Only users with a public profile that opted in via
+        ``accept_ownership_transfers`` are returned. Hidden profiles are
+        never eligible, even if the legacy opt-in flag is set. Results are
+        projected to safe fields (no hidden emails).
+        """
+        if not current_app.config.get("RDM_OWNERSHIP_TRANSFER_ENABLED", False):
+            raise PermissionDeniedError()
+
+        record = self.record_cls.pid.resolve(id_)
+
+        # Only the owner (or someone with manage permission) may look up
+        # potential new owners.
+        try:
+            owner_id = record.parent.access.owned_by.owner_id
+        except Exception:
+            owner_id = None
+        if owner_id is None or str(owner_id) != str(identity.id):
+            try:
+                self.require_permission(identity, "manage", record=record)
+            except Exception:
+                raise PermissionDeniedError()
+
+        if not q:
+            return {"hits": {"hits": [], "total": 0}}
+
+        # System search bypasses profile visibility filtering. UsersService
+        # already forces active+confirmed via its own extra_filter, so we
+        # cannot pass another extra_filter (duplicate kwarg) – filter opt-in
+        # and public visibility in Python instead. Keep the full user hit
+        # shape (id/links/profile/...) so the standard MembersSearchBar
+        # component works unchanged; strip hidden emails to avoid leaking
+        # them to the record owner. Never raise on search errors here:
+        # an empty list keeps the Dropdown neutral instead of red.
+        hits = []
+        seen_ids = set()
+        try:
+            search_results = []
+            for kwargs in ({"suggest": q}, {"q": q}):
+                try:
+                    search_results.append(
+                        current_users_service.search(
+                            system_identity,
+                            **kwargs,
+                        ).to_dict()
+                    )
+                except Exception:
+                    continue
+            for results in search_results:
+                for hit in results.get("hits", {}).get("hits", []):
+                    hit_id = str(hit.get("id"))
+                    if hit_id in seen_ids:
+                        continue
+                    prefs = hit.get("preferences") or {}
+                    if not prefs.get("accept_ownership_transfers"):
+                        continue
+                    if prefs.get("visibility", "restricted") != "public":
+                        continue
+                    if prefs.get("email_visibility", "restricted") != "public":
+                        hit.pop("email", None)
+                    seen_ids.add(hit_id)
+                    hits.append(hit)
+        except Exception:
+            hits = []
+            seen_ids = set()
+
+        # DB fallback for exact username/email matches. The users index is
+        # updated asynchronously after preference changes, so a user that
+        # just opted in may not be indexed yet. An exact match against the
+        # DB guarantees "hello" is found immediately after opting in.
+        # Only eligible (active, confirmed, public, opt-in) users are added,
+        # and duplicates with index hits are skipped.
+        try:
+            query = q.strip()
+            candidates = []
+            if query:
+                user_by_username = current_datastore.find_user(
+                    username=query.lower()
+                )
+                if user_by_username is not None:
+                    candidates.append(user_by_username)
+                if "@" in query:
+                    user_by_email = current_datastore.find_user(
+                        email=query.lower()
+                    )
+                    if user_by_email is not None:
+                        candidates.append(user_by_email)
+            for user in candidates:
+                if user is None or str(user.id) in seen_ids:
+                    continue
+                if not getattr(user, "active", False):
+                    continue
+                if not getattr(user, "confirmed_at", None):
+                    continue
+                prefs = getattr(user, "preferences", {}) or {}
+                if not prefs.get("accept_ownership_transfers"):
+                    continue
+                if prefs.get("visibility", "restricted") != "public":
+                    continue
+                profile = getattr(user, "user_profile", {}) or {}
+                db_hit = {
+                    "id": str(user.id),
+                    "username": getattr(user, "username", None),
+                    "profile": {
+                        "full_name": profile.get("full_name"),
+                        "affiliations": profile.get("affiliations"),
+                    },
+                    "links": {},
+                }
+                if prefs.get("email_visibility", "restricted") == "public":
+                    db_hit["email"] = getattr(user, "email", None)
+                seen_ids.add(str(user.id))
+                hits.append(db_hit)
+        except Exception:
+            pass
+
+        return {"hits": {"hits": hits[:size], "total": len(hits)}}
 
     @unit_of_work()
     def file_modification(self, identity, id_, data=None, uow=None, **kwargs):
